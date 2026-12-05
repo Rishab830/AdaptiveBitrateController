@@ -4,9 +4,10 @@ import { useEffect, useRef } from "react";
 import { pollSignals } from "@/lib/signaling-client";
 import type { RoomSession, SignalEnvelope } from "@/lib/types";
 
-export function useSignalPoll(session: RoomSession | null, onSignal: (signal: SignalEnvelope) => void | Promise<void>) {
+export function useSignalPoll(session: RoomSession | null, onSignal: (signal: SignalEnvelope) => void | Promise<void>, onError?: (error: unknown) => void) {
   const handler = useRef(onSignal);
-  useEffect(() => { handler.current = onSignal; }, [onSignal]);
+  const errorHandler = useRef(onError);
+  useEffect(() => { handler.current = onSignal; errorHandler.current = onError; }, [onSignal, onError]);
   useEffect(() => {
     if (!session) return;
     let cursor = 0;
@@ -22,7 +23,7 @@ export function useSignalPoll(session: RoomSession | null, onSignal: (signal: Si
             cursor = signal.seq;
           }
         } catch (error) {
-          if (!cancelled) console.warn("Signal polling failed", error);
+          if (!cancelled) { console.warn("Signal polling failed", error); errorHandler.current?.(error); }
         }
         await new Promise((resolve) => setTimeout(resolve, 700));
       }

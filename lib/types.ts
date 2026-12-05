@@ -78,11 +78,19 @@ export interface QTableArtifact {
 
 export type SignalPayload =
   | { type: "join" }
-  | { type: "offer"; sdp: RTCSessionDescriptionInit }
-  | { type: "answer"; sdp: RTCSessionDescriptionInit }
-  | { type: "ice"; candidate: RTCIceCandidateInit }
+  // connectionId ties SDP and ICE to one negotiation, so messages left over from
+  // a replaced peer connection are ignored.
+  | { type: "offer"; sdp: RTCSessionDescriptionInit; connectionId: string }
+  | { type: "answer"; sdp: RTCSessionDescriptionInit; connectionId: string }
+  | { type: "ice"; candidate: RTCIceCandidateInit; connectionId: string }
   | { type: "leave" }
+  | { type: "reconnect" }
+  // The host's media source changed; the room stays open.
+  | { type: "source-state"; state: SourceState }
+  // The whole room has ended.
   | { type: "source-ended" };
+
+export type SourceState = "live" | "audio-ended" | "video-ended" | "ended";
 
 export interface SignalEnvelope {
   seq: number;

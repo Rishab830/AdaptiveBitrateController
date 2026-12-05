@@ -62,7 +62,7 @@ cd training
 python -m venv .venv && source .venv/bin/activate     # Windows: .venv\Scripts\activate
 pip install -r requirements.txt
 python train.py            # writes model_v1.zip and model_v2.zip (~1.5M steps each)
-python evaluate.py         # compares PPO vs safety controller vs rate-based; writes eval_v*.json
+python evaluate.py         # compares PPO vs safety controller vs rate-based; prints results only
 python export_policy.py    # writes policy_v1.json and policy_v2.json
 ```
 
@@ -80,7 +80,7 @@ The observation vector is defined once in `shared/obs-spec.json` and built ident
 | High | 2.5 Mbps | 1080p/30 | 96 Kbps |
 | Ultra | 4.5 Mbps | 1080p/60 | 128 Kbps |
 
-Browsers may further constrain an encoder. Flux checks source capabilities, masks unsuitable levels, and falls back to video track constraints when an encoding parameter is ignored.
+Browsers may further constrain an encoder. Flux checks source capabilities, masks unsuitable levels (except in Manual mode), and falls back to video track constraints when applying the encoding parameters fails with an error.
 
 ## Commands
 

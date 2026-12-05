@@ -1,8 +1,12 @@
 import type { RoomSession, SignalEnvelope, SignalPayload } from "./types";
 
+export class SignalingError extends Error {
+  constructor(message: string, public status: number) { super(message); }
+}
+
 async function parse<T>(response: Response): Promise<T> {
   const body = await response.json();
-  if (!response.ok) throw new Error(body.error ?? `Request failed (${response.status})`);
+  if (!response.ok) throw new SignalingError(body.error ?? `Request failed (${response.status})`, response.status);
   return body as T;
 }
 

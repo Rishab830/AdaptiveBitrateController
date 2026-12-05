@@ -26,7 +26,7 @@ describe("ephemeral signaling rooms", () => {
     const viewer = await joinRoom(host.code);
     await Promise.all(Array.from({ length: 12 }, (_, index) => appendSignal(
       host.code, "host", host.token, viewer.participantId,
-      { type: "ice", candidate: { candidate: `candidate-${index}` } },
+      { type: "ice", candidate: { candidate: `candidate-${index}` }, connectionId: "c1" },
     )));
     const messages = await readSignals(host.code, viewer.participantId, viewer.token, 0);
     expect(messages).toHaveLength(12);

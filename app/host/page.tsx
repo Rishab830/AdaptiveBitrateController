@@ -10,12 +10,14 @@ import { decidePpo } from "@/lib/policy/ppo";
 import { decideQTable } from "@/lib/policy/qtable";
 import type { ViewerRaw } from "@/lib/policy/spec";
 import { discretizeState, selectAction, stateKey } from "@/lib/qlearning";
-import { createRoom, getIceServers, leaveRoom, sendSignal } from "@/lib/signaling-client";
-import type { DiscreteState, PeerTelemetry, RewardMode, RoomSession, SignalEnvelope } from "@/lib/types";
+import { createReconnector, RETRY_DELAYS_MS, type Reconnector } from "@/lib/reconnect";
+import { createRoom, getIceServers, leaveRoom, sendSignal, SignalingError } from "@/lib/signaling-client";
+import { sourceStateOf, watchSource } from "@/lib/source-state";
+import type { DiscreteState, PeerTelemetry, RewardMode, RoomSession, SignalEnvelope, SourceState } from "@/lib/types";
 import { applyQuality, collectTelemetry, supportedLevelIds } from "@/lib/webrtc";
 
 interface PeerRuntime {
-  id: string; pc: RTCPeerConnection; channel?: RTCDataChannel; level: number; lastSwitch: number;
+  id: string; connectionId: string; attempt: number; pc: RTCPeerConnection; channel?: RTCDataChannel; level: number; lastSwitch: number;
   local?: PeerTelemetry; remote?: PeerTelemetry; sample?: { at: number; bytes: number }; pendingIce: RTCIceCandidateInit[];
   deliveryHist: number[]; rttHist: number[];
 }
@@ -51,6 +53,13 @@ function explainDecision(state: DiscreteState, from: number[], to: number[], sou
   return capped ? `${reason} The source's resolution or frame rate capped at least one action.` : reason;
 }
 
+const SOURCE_ENDED_MESSAGES: Record<Exclude<SourceState, "live">, string> = {
+  "audio-ended": "The source audio stopped. Video is still streaming; choose a source again to restore audio.",
+  "video-ended": "The source video stopped. Choose a new source to resume video.",
+  ended: "The source stopped. Choose a new source to resume the stream.",
+};
+const ICE_FAILED_MESSAGE = "A network path could not be established for a viewer. Configure TURN for restrictive networks.";
+
 const emptyMetric: PeerTelemetry = { timestamp: 0, outboundBitrate: 0, inboundBitrate: 0, rtt: 0, packetLoss: 0, jitter: 0, framesDropped: 0, framesDecoded: 0, freezeCount: 0, jitterBufferDelay: 0 };
 
 export default function HostPage() {
@@ -70,6 +79,10 @@ export default function HostPage() {
   const [busy, setBusy] = useState("");
   const [capabilities, setCapabilities] = useState({ file: false, camera: false, screen: false });
   const iceServers = useRef<RTCIceServer[]>([]);
+  const reconnector = useRef<Reconnector | null>(null);
+  const unwatchSource = useRef<() => void>(() => {});
+  const [sourceRevision, setSourceRevision] = useState(0);
+  const [sourceState, setSourceState] = useState<SourceState>("live");
 
   useEffect(() => {
     const mediaPrototype = globalThis.HTMLMediaElement?.prototype as (HTMLMediaElement & { captureStream?: () => MediaStream; mozCaptureStream?: () => MediaStream }) | undefined;
@@ -94,12 +107,17 @@ export default function HostPage() {
     }
   }
 
+  async function restartPeers() {
+    if (session) for (const id of [...peers.current.keys()]) { reconnector.current?.cancel(id); await createPeer(id); }
+  }
+
   async function installStream(stream: MediaStream, name: string) {
+    unwatchSource.current();
     source.current?.getTracks().forEach((track) => track.stop());
-    source.current = stream; setSourceName(name); setError("");
+    source.current = stream; setSourceRevision((revision) => revision + 1); setSourceName(name); setError("");
     if (preview.current) { preview.current.srcObject = stream; preview.current.muted = true; await preview.current.play().catch(() => undefined); }
     setStatus("Source ready");
-    if (session) for (const id of peers.current.keys()) await restartPeer(id);
+    await restartPeers();
   }
 
   async function chooseCamera() {
@@ -113,6 +131,9 @@ export default function HostPage() {
   async function chooseFile(file: File) {
     const video = preview.current;
     if (!video) return;
+    // Replacing the element's media ends tracks captured from it; that is not the
+    // source ending on its own.
+    unwatchSource.current();
     const old = video.dataset.url; if (old) URL.revokeObjectURL(old);
     const url = URL.createObjectURL(file); video.dataset.url = url; video.srcObject = null; video.src = url; video.muted = false; video.controls = true;
     try {
@@ -122,74 +143,129 @@ export default function HostPage() {
       if (!capture) throw new Error("This browser cannot capture local video playback. Try camera/screen or a desktop Chromium browser.");
       source.current?.getTracks().forEach((track) => track.stop());
       source.current = capture.call(video); setSourceName(file.name); setStatus("Source ready"); setError("");
-      if (session) for (const id of peers.current.keys()) await restartPeer(id);
+      await restartPeers();
     } catch (cause) { setError(cause instanceof Error ? cause.message : "Could not open this file"); }
+    finally { setSourceRevision((revision) => revision + 1); }
   }
 
   async function beginRoom() {
-    if (!source.current) { setError("Select a source before creating a room."); return; }
+    if (!source.current || sourceStateOf(source.current) === "ended") { setError("Select a source before creating a room."); return; }
     try {
       iceServers.current = await getIceServers();
       const room = await createRoom(); setSession(room); setPersistent(room.persistentSignaling); setStatus("Room is live");
     } catch (cause) { setError(cause instanceof Error ? cause.message : "Could not create room"); }
   }
 
+  const dropPeer = useCallback((viewerId: string) => {
+    reconnector.current?.cancel(viewerId);
+    peers.current.get(viewerId)?.pc.close(); peers.current.delete(viewerId); syncPeers();
+  }, []);
+
   const createPeer = useCallback(async (viewerId: string) => {
     if (!session || !source.current) return;
+    const stream = source.current;
     peers.current.get(viewerId)?.pc.close();
     const pc = new RTCPeerConnection({ iceServers: iceServers.current });
-    const runtime: PeerRuntime = { id: viewerId, pc, level: 0, lastSwitch: Date.now(), pendingIce: [], deliveryHist: [], rttHist: [] };
+    const connectionId = crypto.randomUUID();
+    const runtime: PeerRuntime = { id: viewerId, connectionId, attempt: reconnector.current?.attempts(viewerId) ?? 0, pc, level: 0, lastSwitch: Date.now(), pendingIce: [], deliveryHist: [], rttHist: [] };
     peers.current.set(viewerId, runtime);
-    source.current.getTracks().forEach((track) => pc.addTrack(track, source.current!));
+    const superseded = () => peers.current.get(viewerId) !== runtime;
+    stream.getTracks().forEach((track) => pc.addTrack(track, stream));
     const channel = pc.createDataChannel("telemetry", { ordered: true }); runtime.channel = channel;
     channel.onmessage = (event) => {
       try { const message = JSON.parse(event.data); if (message.type === "telemetry") runtime.remote = message.value; } catch { /* ignore malformed peer data */ }
     };
     pc.onicecandidate = (event) => {
-      if (event.candidate) void sendSignal(session, viewerId, { type: "ice", candidate: event.candidate.toJSON() })
+      if (event.candidate && !superseded()) void sendSignal(session, viewerId, { type: "ice", candidate: event.candidate.toJSON(), connectionId })
         .catch(() => setError("Could not deliver an ICE candidate. Check the signaling service."));
     };
     pc.oniceconnectionstatechange = () => {
-      if (pc.iceConnectionState === "failed") setError("A network path could not be established for a viewer. Configure TURN for restrictive networks.");
+      if (superseded()) return;
+      if (pc.iceConnectionState === "failed") setError(ICE_FAILED_MESSAGE);
+      if (pc.iceConnectionState === "connected") setError((current) => current === ICE_FAILED_MESSAGE ? "" : current);
       syncPeers();
     };
     pc.onconnectionstatechange = () => {
+      if (superseded()) return;
       setStatus(`Viewer ${viewerId.slice(-4)}: ${pc.connectionState}`);
-      if (pc.connectionState === "failed" || pc.connectionState === "closed") peers.current.delete(viewerId);
-      if (pc.connectionState === "disconnected") window.setTimeout(() => {
-        if (pc.connectionState === "disconnected") { pc.close(); peers.current.delete(viewerId); syncPeers(); }
-      }, 8_000);
+      reconnector.current?.update(viewerId, pc.connectionState);
       syncPeers();
     };
-    const offer = await pc.createOffer(); await pc.setLocalDescription(offer);
-    await sendSignal(session, viewerId, { type: "offer", sdp: offer }); syncPeers();
-  }, [session]);
+    reconnector.current?.watch(viewerId);
+    syncPeers();
+    try {
+      await sendSignal(session, viewerId, { type: "source-state", state: sourceStateOf(stream) });
+      const offer = await pc.createOffer(); await pc.setLocalDescription(offer);
+      if (!superseded()) await sendSignal(session, viewerId, { type: "offer", sdp: offer, connectionId });
+    } catch (cause) {
+      if (superseded()) return;
+      // The signaling service answers 400 once the viewer is no longer in the room.
+      if (cause instanceof SignalingError && cause.status === 400) { dropPeer(viewerId); return; }
+      setError(cause instanceof Error ? cause.message : "WebRTC negotiation failed");
+      reconnector.current?.fail(viewerId);
+    }
+  }, [dropPeer, session]);
 
-  async function restartPeer(viewerId: string) { await createPeer(viewerId); }
+  useEffect(() => {
+    if (!session) return;
+    const current = createReconnector({
+      onRetry: (viewerId) => { setStatus(`Reconnecting viewer ${viewerId.slice(-4)}…`); void createPeer(viewerId); },
+      onGiveUp: (viewerId) => { dropPeer(viewerId); setStatus(`Could not reconnect viewer ${viewerId.slice(-4)}. They can retry from their page.`); },
+    });
+    reconnector.current = current;
+    return () => { current.cancelAll(); reconnector.current = null; };
+  }, [createPeer, dropPeer, session]);
+
+  useEffect(() => {
+    const stream = source.current;
+    if (!stream) return;
+    let restart: number | undefined;
+    let previous: SourceState | undefined;
+    const publish = () => {
+      const next = sourceStateOf(stream);
+      if (next === previous) return;
+      previous = next; setSourceState(next);
+      if (session) for (const viewerId of peers.current.keys()) void sendSignal(session, viewerId, { type: "source-state", state: next })
+        .catch(() => setError("Could not tell a viewer about the source change. Check the signaling service."));
+    };
+    publish();
+    const unwatch = watchSource(stream, publish, () => {
+      // Audio and video arrive as separate events; renegotiate once for both.
+      window.clearTimeout(restart);
+      restart = window.setTimeout(() => { for (const viewerId of [...peers.current.keys()]) void createPeer(viewerId); }, 100);
+    });
+    unwatchSource.current = unwatch;
+    return () => { unwatch(); window.clearTimeout(restart); };
+  }, [createPeer, session, sourceRevision]);
 
   const onSignal = useCallback(async (signal: SignalEnvelope) => {
     if (!session) return;
     try {
-      if (signal.payload.type === "join") await createPeer(signal.senderId);
+      if (signal.payload.type === "join" || signal.payload.type === "reconnect") {
+        reconnector.current?.cancel(signal.senderId);
+        await createPeer(signal.senderId);
+        return;
+      }
+      if (signal.payload.type === "leave") { dropPeer(signal.senderId); return; }
       const peer = peers.current.get(signal.senderId);
       if (!peer) return;
-      if (signal.payload.type === "answer") {
+      if (signal.payload.type === "answer" && signal.payload.connectionId === peer.connectionId) {
         await peer.pc.setRemoteDescription(signal.payload.sdp);
         for (const candidate of peer.pendingIce.splice(0)) await peer.pc.addIceCandidate(candidate);
       }
-      if (signal.payload.type === "ice") {
+      if (signal.payload.type === "ice" && signal.payload.connectionId === peer.connectionId) {
         if (peer.pc.remoteDescription) await peer.pc.addIceCandidate(signal.payload.candidate); else peer.pendingIce.push(signal.payload.candidate);
       }
-      if (signal.payload.type === "leave") { peer.pc.close(); peers.current.delete(signal.senderId); syncPeers(); }
     } catch (cause) { setError(cause instanceof Error ? cause.message : "WebRTC negotiation failed"); }
-  }, [createPeer, session]);
+  }, [createPeer, dropPeer, session]);
   useSignalPoll(session, onSignal);
 
   useEffect(() => {
     if (!session) return;
     const timer = window.setInterval(async () => {
       const active = [...peers.current.values()].filter((peer) => peer.pc.connectionState === "connected").slice(0, 2);
-      if (!active.length) return;
+      // With no live video there is nothing to adapt, and zero bitrate would read as a bad network.
+      if (!active.length || !source.current?.getVideoTracks().some((track) => track.readyState === "live")) return;
       for (const peer of active) {
         const sample = await collectTelemetry(peer.pc, "outbound", peer.sample); peer.sample = sample.sample; peer.local = sample.telemetry;
       }
@@ -269,6 +345,7 @@ export default function HostPage() {
   }, [adaptationMode, controllerKind, manualLevel, session]);
 
   async function endRoom() {
+    reconnector.current?.cancelAll();
     if (session) await leaveRoom(session).catch(() => undefined);
     peers.current.forEach((peer) => peer.pc.close()); peers.current.clear(); setSession(null); syncPeers(); setStatus("Room ended");
   }
@@ -276,7 +353,8 @@ export default function HostPage() {
 
   return <main><Header /><div className="shell host-layout">
     <section><div className="eyebrow"><i /> SERVER MODE</div><h1 className="page-title">Broadcast from this device.</h1>
-      <div className="video-stage"><video ref={preview} playsInline /><div className="video-badge">{sourceName}</div></div>
+      <div className="video-stage"><video ref={preview} playsInline /><div className="video-badge">{sourceName}{sourceState === "ended" || sourceState === "video-ended" ? " · stopped" : ""}</div></div>
+      {sourceState !== "live" && <p className="warning" role="alert">{SOURCE_ENDED_MESSAGES[sourceState]}{session ? " Viewers have been told." : ""}</p>}
       <div className="source-bar">{capabilities.file && <label className={`button ${busy ? "disabled" : ""}`}>{busy === "Opening file" ? "Opening file…" : "Local file"}<input disabled={Boolean(busy)} hidden type="file" accept="video/*" onChange={(e) => e.target.files?.[0] && void perform("Opening file", () => chooseFile(e.target.files![0]))} /></label>}
         {capabilities.camera && <button disabled={Boolean(busy)} className="button" onClick={() => void perform("Starting camera", chooseCamera)}>{busy === "Starting camera" ? "Starting camera…" : "Camera"}</button>}{capabilities.screen && <button disabled={Boolean(busy)} className="button" onClick={() => void perform("Starting share", chooseScreen)}>{busy === "Starting share" ? "Starting share…" : "Share screen"}</button>}
         {!session ? <button disabled={Boolean(busy)} className="button primary grow" onClick={() => void perform("Creating room", beginRoom)}>{busy === "Creating room" ? "Creating room…" : "Create room"}</button> : <button disabled={Boolean(busy)} className="button danger grow" onClick={() => void perform("Ending stream", endRoom)}>{busy === "Ending stream" ? "Ending stream…" : "End room"}</button>}</div>
@@ -288,6 +366,7 @@ export default function HostPage() {
       <div className="panel"><div className="section-heading"><h2>Connected clients</h2><span>{peerRows.length}/2</span></div>
         {peerRows.length === 0 && <div className="empty">Share the room code. Client metrics will appear here.</div>}
         {peerRows.map((peer) => <article className="client-card" key={peer.id}><div className="row spread"><b>Client {peer.id.slice(-4).toUpperCase()}</b><span className={`status-dot ${peer.pc.connectionState}`} /> </div>
+          {peer.attempt > 0 && peer.pc.connectionState !== "connected" && <p className="warning">Reconnecting: attempt {peer.attempt} of {RETRY_DELAYS_MS.length}</p>}
           <div className="metric-grid"><Metric label="Quality" value={QUALITY_LEVELS[peer.level].name} /><Metric label="ICE state" value={peer.pc.iceConnectionState} /><Metric label="Outbound" value={formatBitrate(peer.local?.outboundBitrate ?? 0)} /><Metric label="RTT" value={`${Math.round(peer.local?.rtt ?? 0)} ms`} /><Metric label="Loss" value={`${((peer.remote?.packetLoss ?? peer.local?.packetLoss ?? 0) * 100).toFixed(1)}%`} /></div>
         </article>)}
       </div>

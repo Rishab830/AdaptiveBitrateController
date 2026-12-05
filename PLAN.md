@@ -1,52 +1,55 @@
-# Direct Adaptive Streaming with Tabular Q-Learning
+# Direct Adaptive Streaming with Learned Bitrate Control
 
 ## Summary
 
-Replace `PLAN.md` with a browser-based, device-to-device streaming product requiring no Docker, media upload, Python service, FFmpeg, or HLS server.
+Flux is a browser-based, device-to-device streaming site. Streaming needs no Docker, media upload, Python service, FFmpeg, or HLS server. Python is used only for optional offline PPO training.
 
-The website will have two roles:
+The website has two roles:
 
 - **Server Mode:** selects a local file, camera/microphone, or screen source and broadcasts it.
 - **Client Mode:** joins a room and watches the live stream.
 
-The site will be deployed to Vercel. WebRTC will carry media directly from the server device to as many as two client devices. Vercel and Redis will handle only temporary connection signaling; video and audio will never be uploaded or stored.
+The site is designed for Vercel. WebRTC carries media from the server device to as many as two client devices. API routes and Redis handle only temporary connection signaling.
 
-## Architecture and Product Behavior
+This document describes what the code currently does. Work that was planned but is not built is listed under [Not yet implemented](#not-yet-implemented).
+
+## Architecture and product behavior
 
 ### Web application
 
-- Use Next.js, React, and TypeScript with responsive desktop and mobile interfaces.
-- Provide a role-selection landing page for Server Mode and Client Mode.
-- Use capability detection so unsupported capture sources are hidden with an explanation.
-- Support:
-  - Local video-file playback and capture where the browser exposes media capture.
+- Next.js, React, and TypeScript, with responsive layouts.
+- A landing page links to Server Mode, Client Mode, and the Policies page.
+- Capture sources the browser does not expose are hidden. A warning appears when none is available.
+- Sources:
+  - Local video-file playback, captured with `captureStream()` or `mozCaptureStream()`.
   - Camera and microphone through `getUserMedia()`.
   - Screen and optional system audio through `getDisplayMedia()`.
-- Server Mode controls play, pause, seeking, source changes, and session termination.
-- Clients join the server’s current live position and cannot seek into media that was never transmitted.
-- Support two simultaneous clients through separate `RTCPeerConnection` instances.
-- Create a separate adaptive encoding configuration for each client.
-- Target current desktop and mobile browsers, while treating individual source types as capability-dependent because local-media and screen capture are not consistently exposed on every mobile browser.
-- Show actionable permission, unsupported-browser, disconnected-peer, and source-ended states.
+- Local files get the browser's native playback controls. Changing the source during a session renegotiates every client connection.
+- When a source track ends on its own (screen sharing stopped from the browser, a device removed, a file finishing), the server shows it and sends clients a `source-state` signal. The room stays open, adaptation pauses without live video, and choosing a new source (or replaying the file) resumes the stream.
+- Clients receive the live stream only.
+- Each client has its own `RTCPeerConnection` and its own encoding settings.
 
 ### Rooms, signaling, and connectivity
 
-- Create six-character expiring room codes. Entering a valid code immediately joins without server approval.
-- Use Vercel HTTP API routes and short polling for SDP offers, answers, and ICE candidates.
-- Persist only short-lived signaling records in Upstash Redis:
-  - Room and signal TTL: two hours.
-  - Maximum two active client slots.
-  - Host receives a private management token.
-  - Clients receive scoped participant tokens.
-- Rate-limit room creation, join attempts, and signaling writes.
-- Delete signaling data when the host ends a session; allow TTL cleanup after an unexpected disconnect.
-- Use public STUN servers by default.
-- Support optional TURN configuration through Vercel environment variables. TURN may relay encrypted packets when a direct path is impossible but must never store media.
-- No media bytes, selected files, Q-tables, or session recordings pass through Vercel or Redis.
+- Six-character room codes. A valid code joins immediately without server approval.
+- Vercel HTTP API routes carry SDP offers, answers, and ICE candidates. Clients and server poll about every 700 ms.
+- Signaling records live in Upstash Redis, or in process memory when Redis is not configured:
+  - Room and signal TTL of two hours, refreshed by activity in Redis.
+  - Maximum two client slots. A client that stops polling for 20 seconds loses its slot at the next join attempt.
+  - The signal log keeps the latest 500 messages per room.
+  - The server receives a private host token; each client receives its own participant token.
+- Per-IP rate limits per minute: 10 room creations, 20 join attempts, 600 signal writes. Signal reads, room deletion, and leaving are not rate limited.
+- Ending a room notifies clients, rejects new joins, and shortens the room record's TTL to five minutes. The signal log expires on its own TTL.
+- A client sends a leave beacon when its page is hidden. 
+- The server rebuilds a peer connection that fails, stays disconnected for eight seconds, or does not connect within 15 seconds of an offer. After six attempts with growing delays it drops the peer; the client can ask again with **Retry now**. A client that has lost its slot or room is told and offered a rejoin.
+- SDP and ICE messages carry a connection ID so that leftovers from a replaced connection are ignored.
+- Public Google STUN servers by default.
+- Optional TURN through environment variables. TURN may relay encrypted packets when a direct path is impossible.
+- No media bytes, selected files, Q-tables, or session recordings pass through the API routes or Redis.
 
 ### WebRTC bitrate actions
 
-Use five joint audio/video actions:
+Five joint audio/video levels:
 
 | Level | Video target | Maximum output | Frame rate | Audio target |
 |---|---:|---:|---:|---:|
@@ -56,131 +59,147 @@ Use five joint audio/video actions:
 | High | 2.5 Mbps | 1080p | 30 fps | 96 Kbps |
 | Ultra | 4.5 Mbps | 1080p | 60 fps | 128 Kbps |
 
-- Apply decisions with `RTCRtpSender.setParameters()` using `maxBitrate`, `maxFramerate`, and `scaleResolutionDownBy`.
-- Use track constraints as a resolution fallback where browsers do not apply `scaleResolutionDownBy`.
-- Mask actions exceeding the source resolution, source frame rate, encoder capability, or device capability.
-- Verify the parameters after applying them and record unsupported audio/video controls.
-- Keep audio at the nearest supported encoder rate when a browser ignores dynamic audio bitrate changes.
+- Decisions are applied with `RTCRtpSender.setParameters()` using `maxBitrate`, `maxFramerate`, `scaleResolutionDownBy`, and `degradationPreference`.
+- If `setParameters()` throws for video, track constraints are applied instead. If it throws for audio, the browser keeps control of audio.
+- Levels above the source resolution or frame rate are masked (levels up to 30 fps are always allowed on frame rate). Manual mode skips this mask.
 
-## RL Design and Interfaces
+## Controllers
 
-### State and telemetry
+The server chooses one of three controllers: **Q-table**, **PPO**, or **Manual** (one fixed level for all clients). A rule-based **safety controller** backs up the two learned ones. Active policies are never updated during a stream.
 
-Run an adaptation cycle every two seconds. Server-side WebRTC statistics and client telemetry sent over a reliable data channel will include:
+### Telemetry
 
-- Server device:
-  - Actual outbound bitrate and bytes sent.
-  - Estimated available outgoing bitrate when exposed.
-  - Round-trip time and retransmissions.
-  - Encoder time, frames encoded, frames dropped, and quality-limitation reason.
-  - Aggregate target and measured upload across both clients.
-  - Optional `navigator.connection` network type, downlink estimate, and RTT.
-- Client device:
-  - Actual inbound bitrate.
-  - Packet loss, jitter, retransmission requests, and decode time.
-  - Jitter-buffer delay, dropped frames, freezes, and rendered frame rate.
-  - Optional client network type, downlink estimate, and RTT.
+An adaptation cycle runs every two seconds. The server combines its own WebRTC statistics with statistics each client sends over an ordered data channel:
 
-Missing non-standard estimates will map to explicit `unknown` state bins. The algorithm will rely primarily on measured WebRTC path statistics instead of assuming browsers can reveal exact ISP bandwidth.
+- Outbound and inbound video bitrate.
+- Estimated available outgoing bitrate, when exposed.
+- Round-trip time, packet loss, and jitter.
+- Dropped and decoded frames, freeze count and duration, and jitter-buffer delay, combined into an impairment severity from 0 to 1.
+- Quality-limitation reason, when exposed.
+- Optional `navigator.connection` type, downlink estimate, and RTT.
 
-Discretize the state using:
+### Q-table state
 
-- Available-bandwidth-to-current-target ratio.
-- Delivered-bitrate-to-target ratio.
-- RTT, jitter, and packet-loss bins.
-- Recent freeze or severe frame-drop flag.
-- Current bitrate level.
-- Time since the last bitrate change.
-- Aggregate host-upload headroom.
-- Host and client connection-type hints, including `unknown`.
+| Feature | Definition | Bin edges |
+|---|---|---|
+| Headroom | Lowest ratio of estimated capacity to current video target across clients | 0.75, 1, 1.5, 2.5 |
+| Delivery | Lowest inbound/outbound ratio | 0.5, 0.75, 0.9, 1.1 |
+| RTT | Highest across clients, ms | 75, 150, 300 |
+| Loss | Highest across clients | 0.01, 0.03, 0.08 |
+| Jitter | Highest across clients, seconds | 0.03, 0.075 |
+| Freeze | Any impairment severity of 0.25 or more | yes/no |
+| Current levels | One per client | five each |
+| Time since switch | Most recent change on any client, seconds | 4, 10 |
+| Aggregate headroom | Total estimated capacity over total target | 0.75, 1, 1.5, 2.5 |
 
-### Q-learning controller
+Estimated capacity is the lower of the available outgoing bitrate and the downlink hint. When neither exists, it equals the current target. A missing delivery measurement counts as 100%. Connection type is collected but is not part of the state.
 
-- Train sparse tabular Q-tables in a Web Worker so the UI remains responsive.
-- Store policy profiles, training results, and active tables in IndexedDB.
-- Allow JSON import/export for moving a trained Q-table to another server device.
-- Keep active tables immutable during streaming; live sessions perform inference only.
-- Train separate one-client and two-client policies.
-- For two clients, use a joint action containing both bitrate levels, giving 25 possible action pairs. This lets the policy account for shared server upload rather than making two conflicting independent decisions.
-- Give both clients equal weight in the aggregate reward.
-- Use epsilon-greedy Q-learning with defaults:
-  - Learning rate: `0.1`
-  - Discount factor: `0.95`
-  - Epsilon: `1.0` decaying to `0.05`
-  - Episodes: `10,000`
-  - Deterministic configurable seed
-- Generate synthetic episodes representing changing server uplink, client downlink, latency, loss, jitter, device encoding limits, and one/two-client contention.
-- Include constrained mobile, unstable wireless, and stable broadband starter profiles.
+### Q-learning
 
-Retain three QoE objectives:
+- Sparse tabular Q-tables, trained in a Web Worker.
+- Separate one-client and two-client tables. Two clients use a joint action with 25 level pairs.
+- Learning rate `0.1`, discount factor `0.95`.
+- Epsilon starts at `1.0` and falls linearly to `0.05`, reaching the floor at about 76% of training.
+- Default `10,000` training steps (labelled "episodes" in the interface; each one is a single transition of one continuous run).
+- Configurable seed; the same profile and seed give the same table and evaluation.
+- The profile sets minimum and maximum bandwidth, volatility, latency, loss, viewer count, and reward mode. Both synthetic clients see identical conditions and share the bandwidth equally.
+- Policies are stored in IndexedDB, with JSON import and export.
+- A state that is missing from the table, or has only zero values, goes to the safety controller.
 
-- **Balanced:** quality `1.0`, freezes `4.0`, switching `0.5`, underutilization `0.5`
-- **Quality:** quality `1.4`, freezes `2.5`, switching `0.25`, underutilization `0.8`
-- **Stall avoidant:** quality `0.8`, freezes `6.0`, switching `0.5`, underutilization `0.25`
+### PPO
 
-Reward high delivered quality while penalizing:
+- MaskablePPO (sb3-contrib) trained offline in Python, one model per room size, each serving all three reward modes.
+- Observation order and normalization are defined in `shared/obs-spec.json`.
+- Exported as JSON weight matrices and evaluated in TypeScript.
+- A proposed jump of more than two levels during a freeze goes to the safety controller.
 
-- Freezes, severe frame drops, and excessive latency.
-- Large or frequent bitrate changes.
-- Staying below a sustainably available bitrate.
-- Selecting targets that overcommit aggregate server upload.
+### Safety controller
 
-### Application interfaces
+Network health is judged from the worst client, and each client moves from its own current level. It steps down one level (two in Stall Avoidant) on a freeze, headroom below 0.75, delivery below 50%, or loss of at least 8%. Otherwise it probes upward when delivery and loss are healthy, with timing that depends on the reward mode, and adds a further step when headroom is at least 1.5.
+
+### Reward
+
+`quality − impairment penalty − switching penalty − underutilization penalty`
+
+| Mode | Quality | Freeze | Switching | Underutilization |
+|---|---:|---:|---:|---:|
+| Balanced | 1.45 | 3.5 | 0.35 | 0.65 |
+| Quality | 1.9 | 2.8 | 0.2 | 0.85 |
+| Stall avoidant | 1.1 | 4.75 | 0.4 | 0.35 |
+
+- Quality is the mean selected level divided by 4, so clients count equally.
+- The impairment penalty uses the larger of measured impairment and overload severity. Overload severity starts when total requested video bitrate exceeds capacity by 5% and saturates at 50%.
+- Switching is the mean level change divided by 4.
+- Underutilization is the unused fraction of capacity.
+- Latency has no direct reward term.
+
+## Interfaces
 
 - Server dashboard:
-  - Source preview and playback controls.
-  - Room code and connected-client list.
-  - Per-client bitrate, RTT, loss, jitter, frame health, and QoE.
-  - Aggregate server upload and encoding load.
-  - Current discrete state, selected joint action, Q-value, and reason for masked actions.
+  - Source preview, room code, and connected clients.
+  - Per client: quality level, ICE state, outbound bitrate, RTT, and loss.
+  - Controller, reward-mode, and manual-level selectors.
+  - History of the last 12 decisions: controller, state bins and key, level changes, Q-value or PPO logit score, and a reason that notes source capping.
 - Client dashboard:
-  - Live player.
-  - Connection status, current bitrate, latency, loss, and freeze count.
-  - Compact mobile layout and fullscreen playback.
-- Training dashboard:
-  - Network-profile editor.
-  - Reward-mode selection.
+  - Live player with native controls.
+  - Connection status, quality level, inbound bitrate, RTT, loss, jitter, dropped frames, and network type.
+  - A dialog when the server ends the stream, and one with a rejoin button when the client is no longer in the room.
+  - Notices for a stopped source and for an interrupted connection (with **Retry now**).
+- Policies page:
+  - Network-profile editor, reward mode, and viewer count.
   - Training progress and cancellation.
-  - Held-out evaluation results.
-  - Policy activation, deletion, import, and export.
+  - Per policy: mean reward, freeze rate, and state count (layer count for PPO).
+  - Activation, deletion, import, and export. One policy is pinned at a time; otherwise the newest compatible one is used.
 - Signaling API:
   - `POST /api/rooms`
   - `POST /api/rooms/:code/join`
   - `POST /api/rooms/:code/signals`
   - `GET /api/rooms/:code/signals?cursor=...`
+  - `POST /api/rooms/:code/leave`
   - `DELETE /api/rooms/:code`
   - `GET /api/ice-config`
-- Define versioned TypeScript interfaces for signaling envelopes, client telemetry, discretized states, joint actions, training profiles, evaluation summaries, and exported Q-table artifacts.
+- TypeScript types live in `lib/types.ts`. Policy artifacts are versioned: schema 2 for Q-tables, schema 3 for PPO.
 
-## Testing and Documentation
+## Testing
 
-- Unit-test state discretization, reward calculations, action masking, Q-updates, epsilon decay, sparse serialization, synthetic traces, and joint-action selection.
-- Test that switching penalties reduce oscillation and underutilization penalties prevent a policy from remaining unnecessarily at low quality.
-- Test Redis TTLs, participant limits, token scope, room-code collision handling, signaling cursors, rate limits, and cleanup.
-- Integration-test WebRTC negotiation, ICE trickling, data-channel telemetry, adaptive sender parameters, disconnect/reconnect, source replacement, late joining, and two-client contention.
-- Browser-test desktop and mobile layouts using capability mocks, with manual real-device checks for Chrome, Edge, Safari, Android, and iOS.
-- Verify through network inspection that media travels through WebRTC and never through Vercel API routes.
-- Acceptance criteria:
-  - One server can stream to two clients without uploading the source media.
-  - Each client can receive a different bitrate.
-  - Every adaptation is attributable to a Q-table state/action.
-  - Both endpoints contribute measurable connection data when available.
-  - The stream remains functional when optional network-information fields are absent.
-  - Identical seeds reproduce training results.
-  - The project runs with `npm install` and `npm run dev` and deploys through a standard Vercel build.
-- Include a README and technical report covering deployment, Redis/TURN configuration, architecture, privacy, MDP design, reward modes, experiments, browser limitations, and demonstration steps.
+Current coverage:
 
-## Assumptions and Deferred Questions
+- Unit tests: state discretization, joint-action encoding, reward ordering, impairment severity, seeded Q-training reproducibility, table lookup and safety fallback, and manual quality application.
+- Recovery tests: source-track state and listeners, and reconnection timing, retry limit, and cancellation.
+- PPO runtime tests: observation feature order, history padding, clamping and neutral second slot, MLP forward pass, masked argmax, per-viewer source masking, and the safety handoff.
+- Signaling tests (in-memory store): targeted delivery, two-client limit, token checks, slot reuse, signal ordering, and room ending.
+- `npm run test:webrtc` (needs a running server and Chromium): joining, received video, decision history, quality increase, manual override, second client, reload and rejoin, and room ending.
 
-- No Docker, native companion application, FastAPI, FFmpeg, HLS packaging, media uploads, authentication accounts, recording, or online learning are included.
-- Server Mode refers to the broadcasting browser, not a conventional media backend.
-- Exact ISP bandwidth cannot be read reliably from a browser; measured WebRTC statistics and optional connection hints are the RL inputs.
-- Mobile support uses capability-based source availability. `captureStream()` and screen capture are not universally available ([MDN media capture](https://developer.mozilla.org/en-US/docs/Web/API/HTMLMediaElement/captureStream), [MDN screen capture](https://developer.mozilla.org/en-US/docs/Web/API/MediaDevices/getDisplayMedia)).
-- Dynamic WebRTC encoding parameters use compatibility fallbacks because individual settings vary across browsers ([MDN `setParameters`](https://developer.mozilla.org/en-US/docs/Web/API/RTCRtpSender/setParameters)).
+## Not yet implemented
 
-No blocking v1 questions remain. Questions for a later version are:
+- Interface: server playback controls beyond the native ones for files; per-client jitter, frame health, and QoE; aggregate upload and encoding load; Q-values for masked actions and per-action mask reasons; client freeze count; held-out evaluation detail (mean level, switch rate, underutilization are computed for Q-tables but not shown).
+- Verification of encoder parameters after applying them, a record of unsupported controls in the interface, and masking by encoder or device capability.
+- Connection-type hints in the Q-state, a latency reward term, and device encoding limits in synthetic training.
+- Starter profiles for constrained mobile and unstable wireless networks (only a stable broadband default exists).
+- Versioned signaling envelopes and telemetry.
+- Tests for the exported PPO models and TypeScript/Python observation parity, epsilon decay, switching and underutilization behavior, Redis behavior, TTLs, room-code collisions, rate limits, source replacement, two-client contention, and mobile layouts.
+- Recorded evaluation results for the PPO models; the exported policies contain zero placeholders.
 
-1. Should policies and session metrics eventually sync across devices through user accounts?
+## Acceptance criteria
+
+- One server can stream to two clients without uploading the source media.
+- Each client can receive a different bitrate under a learned two-client policy.
+- Every adaptation is labelled with its controller and state.
+- The stream remains functional when optional network-information fields are absent.
+- Identical seeds reproduce Q-training results.
+- The project runs with `npm install` and `npm run dev` and deploys through a standard Vercel build.
+
+## Assumptions and deferred questions
+
+- No Docker, native companion application, FastAPI, FFmpeg, HLS packaging, media uploads, authentication accounts, recording, or online learning.
+- Server Mode refers to the broadcasting browser, not a media backend.
+- Exact ISP bandwidth cannot be read reliably from a browser; WebRTC statistics and optional connection hints are the controller inputs.
+- Source availability depends on the browser. `captureStream()` and screen capture are not universally available ([MDN media capture](https://developer.mozilla.org/en-US/docs/Web/API/HTMLMediaElement/captureStream), [MDN screen capture](https://developer.mozilla.org/en-US/docs/Web/API/MediaDevices/getDisplayMedia)).
+- Dynamic encoding parameters vary across browsers ([MDN `setParameters`](https://developer.mozilla.org/en-US/docs/Web/API/RTCRtpSender/setParameters)).
+
+Questions for a later version:
+
+1. Should policies and session metrics sync across devices through user accounts?
 2. Should clients be able to request playback controls or communicate with the server?
 3. Should a later version add encrypted recording or replay?
 4. Should scaling beyond two clients use a dedicated SFU rather than direct peer connections?
